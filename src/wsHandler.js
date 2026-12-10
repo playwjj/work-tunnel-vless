@@ -5,8 +5,10 @@ const { CONNECTION_CONFIG } = require("./config");
 
 const SUCCESS_RESPONSE = Buffer.from([0x00, 0x00]);
 const HEARTBEAT_INTERVAL = 30000;
+// WebSocket 关闭后给目标连接留出的收尾时间，超时仍未关闭则强制销毁
+const LINGER_TIMEOUT = 10000;
 
-function setupWebSocketServer(server, uuid, { heartbeatInterval = HEARTBEAT_INTERVAL } = {}) {
+function setupWebSocketServer(server, uuid, { heartbeatInterval = HEARTBEAT_INTERVAL, lingerTimeout = LINGER_TIMEOUT } = {}) {
   const wss = new WebSocketServer({ server });
   const validateUUID = createUUIDValidator(uuid);
 
@@ -71,13 +73,17 @@ function setupWebSocketServer(server, uuid, { heartbeatInterval = HEARTBEAT_INTE
         socket.once("timeout", () => socket.destroy(new Error(`连接 ${host}:${port} 超时`)));
 
         let closed = false;
+        let lingerTimer;
         const cleanup = () => {
           if (closed) return;
           closed = true;
+          clearTimeout(lingerTimer);
           wsStream.destroy();
           socket.destroy();
         };
 
+        // 正常结束靠 pipe 传递半关闭：目标先关时 wsStream.end() 会等数据发完再关 WebSocket，
+        // 客户端先关时 socket.end() 向目标发 FIN。异常情况才走 cleanup 强制销毁两端。
         wsStream.pipe(socket);
         socket.pipe(wsStream);
 
@@ -89,8 +95,17 @@ function setupWebSocketServer(server, uuid, { heartbeatInterval = HEARTBEAT_INTE
           console.error("[ERROR] WebSocket 传输错误:", err.message);
           cleanup();
         });
-        socket.once("close", cleanup);
+        // 目标正常关闭（收到过 FIN）时不能立刻销毁 wsStream，否则尚未发给客户端的尾部数据会被丢弃
+        socket.once("close", () => {
+          if (!socket.readableEnded) cleanup();
+        });
         wsStream.once("close", cleanup);
+        // WebSocket 无论以何种方式关闭（含心跳 terminate），目标连接都必须随之释放：
+        // 先留时间让 FIN 和剩余数据送达，目标不回 FIN 也不发数据时到点强制销毁
+        ws.once("close", () => {
+          if (socket.destroyed) cleanup();
+          else lingerTimer = setTimeout(cleanup, lingerTimeout);
+        });
       } catch (err) {
         console.error("[ERROR] WebSocket 消息处理错误:", err.message);
         ws.close();
